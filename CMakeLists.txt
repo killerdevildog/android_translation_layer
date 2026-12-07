@@ -1,285 +1,276 @@
-cmake_minimum_required(VERSION 3.16)
-project(android_translation_layer_unified)
+cmake_minimum_required(VERSION 3.20)
+project(android_translation_layer_unified VERSION 0.1.0 LANGUAGES C CXX Java)
 
-# Build configuration
-set(BUILD_DIR "${CMAKE_BINARY_DIR}")
-set(INSTALL_PREFIX "${BUILD_DIR}/install")
-set(BIN_DIR "${BUILD_DIR}/bin")
-set(LIB_DIR "${BUILD_DIR}/lib")
-set(INCLUDE_DIR "${BUILD_DIR}/include")
-set(PKGCONFIG_DIR "${LIB_DIR}/pkgconfig")
-set(THIRDPARTY_DIR "${CMAKE_SOURCE_DIR}/thirdparty")
+# =============================================================================
+# Global configuration
+# =============================================================================
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Number of parallel jobs
+# Unified install prefix
+set(UNIFIED_INSTALL_PREFIX ${CMAKE_BINARY_DIR}/install)
+set(UNIFIED_LIB_DIR ${UNIFIED_INSTALL_PREFIX}/lib)
+set(UNIFIED_BIN_DIR ${UNIFIED_INSTALL_PREFIX}/bin)
+set(UNIFIED_INCLUDE_DIR ${UNIFIED_INSTALL_PREFIX}/include)
+set(UNIFIED_PKGCONFIG_DIR ${UNIFIED_LIB_DIR}/pkgconfig)
+set(UNIFIED_JAVA_DIR ${UNIFIED_LIB_DIR}/java)
+
+# Parallel jobs
 include(ProcessorCount)
 ProcessorCount(NPROC)
 if(NPROC EQUAL 0)
     set(NPROC 4)
 endif()
 
-# Create output directories
-file(MAKE_DIRECTORY ${BIN_DIR})
-file(MAKE_DIRECTORY ${LIB_DIR})
-file(MAKE_DIRECTORY ${INCLUDE_DIR})
-file(MAKE_DIRECTORY ${PKGCONFIG_DIR})
-file(MAKE_DIRECTORY "${LIB_DIR}/art")
-file(MAKE_DIRECTORY "${LIB_DIR}/java")
-file(MAKE_DIRECTORY "${LIB_DIR}/java/dex/art")
-file(MAKE_DIRECTORY "${LIB_DIR}/java/dex/art/natives")
+# Java Configuration
+find_package(Java REQUIRED COMPONENTS Development)
+if(Java_JAVAC_EXECUTABLE)
+    set(JAVA_HOME_DIR ${JAVA_HOME})
+    message(STATUS "Using Java: ${JAVA_HOME_DIR}")
+else()
+    message(FATAL_ERROR "Java Development Kit not found")
+endif()
 
-message(STATUS "Build directory: ${BUILD_DIR}")
-message(STATUS "Install prefix: ${INSTALL_PREFIX}")
-message(STATUS "Binary directory: ${BIN_DIR}")
-message(STATUS "Library directory: ${LIB_DIR}")
+# dx tool from Android SDK
+find_program(DX_TOOL dx
+    PATHS /opt/android-sdk/build-tools/34.0.0 /opt/android-sdk/build-tools/33.0.0 /opt/android-sdk/build-tools/32.0.0
+    DOC "Android SDK dx tool"
+)
+if(NOT DX_TOOL)
+    message(WARNING "dx tool not found - DEX conversion will fail")
+endif()
+
+# =============================================================================
+# FEX-Emu Integration (for x86_64 guest translation on aarch64 host)
+# =============================================================================
+include(FetchContent)
+
+option(BUILD_FEX_EMU "Build FEX-Emu for x86_64 guest translation (requires network)" OFF)
+
+# FEX-Emu provides x86_64 guest translation (runs on aarch64 host).
+# On x86_64 hosts with ENABLE_X86_HOST_DEBUG, it builds the x86_64 JIT/interpreter.
+# ARM translation is NOT provided by FEX-Emu; our custom engine handles ARM->x86_64.
+if(BUILD_FEX_EMU)
+    FetchContent_Declare(
+        fex_emu
+        GIT_REPOSITORY https://github.com/FEX-Emu/FEX.git
+        GIT_TAG FEX-2407  # Stable release tag
+        GIT_SHALLOW TRUE
+        GIT_PROGRESS TRUE
+    )
+
+    # Configure FEX-Emu build options
+    set(FEX_BUILD_DOCS OFF CACHE BOOL "Disable docs")
+    set(FEX_BUILD_TESTS OFF CACHE BOOL "Disable tests")
+    set(FEX_BUILD_INTERCEPTOR ON CACHE BOOL "Enable interceptor library")
+    set(FEX_BUILD_ROOTFS OFF CACHE BOOL "Disable rootfs")
+    set(FEX_CONFIGURATION "Release" CACHE STRING "Build type")
+    # FEX-Emu rejects x86_64 hosts unless ENABLE_X86_HOST_DEBUG is enabled
+    set(ENABLE_X86_HOST_DEBUG ON CACHE BOOL "Enable compiling FEX-Emu on x86_64 host")
+
+    FetchContent_MakeAvailable(fex_emu)
+
+    message(STATUS "FEX-Emu integration enabled for x86_64 guest translation")
+else()
+    message(STATUS "FEX-Emu disabled (ARM->x86_64 translation handled by custom engine)")
+endif()
+
+# =============================================================================
+# box86/box64 removed; ARM translation handled by custom engine (atl_translation)
+# =============================================================================
+set(BOX86_FOUND FALSE)
+set(BOX64_FOUND FALSE)
+
+# Create output directories
+file(MAKE_DIRECTORY ${UNIFIED_BIN_DIR})
+file(MAKE_DIRECTORY ${UNIFIED_LIB_DIR})
+file(MAKE_DIRECTORY ${UNIFIED_INCLUDE_DIR})
+file(MAKE_DIRECTORY ${UNIFIED_PKGCONFIG_DIR})
+file(MAKE_DIRECTORY ${UNIFIED_JAVA_DIR}/dex/art)
+file(MAKE_DIRECTORY ${UNIFIED_JAVA_DIR}/dex/art/natives)
+file(MAKE_DIRECTORY ${UNIFIED_JAVA_DIR}/dex/android_translation_layer)
+file(MAKE_DIRECTORY ${UNIFIED_JAVA_DIR}/dex/android_translation_layer/natives)
+
+message(STATUS "Unified install prefix: ${UNIFIED_INSTALL_PREFIX}")
 message(STATUS "Parallel jobs: ${NPROC}")
 
 # =============================================================================
-# Step 1: Build wolfSSL
+# Build wolfSSL (uses upstream CMakeLists.txt)
 # =============================================================================
-set(WOLFSSL_DIR "${THIRDPARTY_DIR}/wolfssl")
-set(WOLFSSL_BUILD_DIR "${BUILD_DIR}/wolfssl_build")
+set(WOLFSSL_TLS13 ON CACHE BOOL "Enable TLS 1.3")
+set(WOLFSSL_DTLS ON CACHE BOOL "Enable DTLS")
+set(WOLFSSL_SRTP OFF CACHE BOOL "Disable DTLS-SRTP")
+set(WOLFSSL_OPENSSLEXTRA ON CACHE BOOL "Enable OpenSSL extra API")
+set(WOLFSSL_OPENSSLALL OFF CACHE BOOL "Disable OpenSSL all API")
+set(WOLFSSL_CURVE25519 ON CACHE BOOL "Enable Curve25519")
+set(WOLFSSL_ED25519 ON CACHE BOOL "Enable Ed25519")
+set(WOLFSSL_SHA512 ON CACHE BOOL "Enable SHA-512")
+set(WOLFSSL_SHA384 ON CACHE BOOL "Enable SHA-384")
+set(WOLFSSL_AESGCM ON CACHE BOOL "Enable AES-GCM")
+set(WOLFSSL_AESCBC ON CACHE BOOL "Enable AES-CBC")
+set(WOLFSSL_HKDF ON CACHE BOOL "Enable HKDF")
+set(WOLFSSL_RSA_PSS ON CACHE BOOL "Enable RSA-PSS")
+set(WOLFSSL_JNI ON CACHE BOOL "Enable JNI support")
+set(WOLFSSL_INSTALL ON CACHE BOOL "Create install targets")
+set(WOLFSSL_STATIC OFF CACHE BOOL "Build shared libraries")
+set(WOLFSSL_DEBUG OFF CACHE BOOL "Disable debug build")
+set(CMAKE_INSTALL_PREFIX ${UNIFIED_INSTALL_PREFIX} CACHE PATH "Install prefix" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library directory" FORCE)
 
-add_custom_command(
-    OUTPUT ${WOLFSSL_BUILD_DIR}/.built
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${WOLFSSL_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E chdir ${WOLFSSL_DIR} autoreconf -i
-    COMMAND ${CMAKE_COMMAND} -E chdir ${WOLFSSL_BUILD_DIR} ${WOLFSSL_DIR}/configure
-        --prefix=${INSTALL_PREFIX}
-        --libdir=${LIB_DIR}
-        --enable-shared
-        --disable-opensslall
-        --disable-opensslextra
-        --enable-aescbc-length-checks
-        --enable-curve25519
-        --enable-ed25519
-        --enable-ed25519-stream
-        --enable-oldtls
-        --enable-base64encode
-        --enable-tlsx
-        --enable-scrypt
-        --disable-examples
-        --enable-crl
-        --enable-jni
-        --enable-sessioncerts
-    COMMAND ${CMAKE_COMMAND} -E chdir ${WOLFSSL_BUILD_DIR} make -j${NPROC}
-    COMMAND ${CMAKE_COMMAND} -E chdir ${WOLFSSL_BUILD_DIR} make install
-    COMMAND ${CMAKE_COMMAND} -E touch ${WOLFSSL_BUILD_DIR}/.built
-    COMMENT "Building wolfSSL..."
-    VERBATIM
+add_subdirectory(thirdparty/wolfssl EXCLUDE_FROM_ALL)
+
+# Make wolfSSL targets available globally
+# wolfSSL's CMakeLists.txt already creates wolfssl::wolfssl alias
+# add_library(wolfssl::wolfcrypt ALIAS wolfcrypt)  # wolfcrypt is not a separate target
+
+# =============================================================================
+# Build bionic_translation
+# =============================================================================
+set(CMAKE_INSTALL_PREFIX ${UNIFIED_INSTALL_PREFIX} CACHE PATH "Install prefix" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library directory" FORCE)
+
+add_subdirectory(thirdparty/bionic_translation EXCLUDE_FROM_ALL)
+
+# Make bionic targets available globally
+add_library(bionic::dl_bio ALIAS dl_bio)
+add_library(bionic::c_bio ALIAS c_bio)
+add_library(bionic::pthread_bio ALIAS pthread_bio)
+add_library(bionic::stdcpp_bio ALIAS stdc++_bio)
+
+# =============================================================================
+# Build art_standalone
+# =============================================================================
+set(CMAKE_INSTALL_PREFIX ${UNIFIED_INSTALL_PREFIX} CACHE PATH "Install prefix" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library directory" FORCE)
+
+add_subdirectory(thirdparty/art_standalone EXCLUDE_FROM_ALL)
+
+# =============================================================================
+# Build custom ARM translation engine
+# =============================================================================
+set(CMAKE_INSTALL_PREFIX ${UNIFIED_INSTALL_PREFIX} CACHE PATH "Install prefix" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library directory" FORCE)
+
+add_subdirectory(${CMAKE_SOURCE_DIR}/src/translation EXCLUDE_FROM_ALL)
+
+# Pass translation engine status to ATL build
+set(ATL_TRANSLATION_FOUND TRUE CACHE INTERNAL "Custom ARM translation engine found")
+
+# =============================================================================
+# Build android_translation_layer (main ATL project)
+# =============================================================================
+set(CMAKE_INSTALL_PREFIX ${UNIFIED_INSTALL_PREFIX} CACHE PATH "Install prefix" FORCE)
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Library directory" FORCE)
+
+# Pass unified directories to ATL build
+set(UNIFIED_LIB_DIR ${UNIFIED_LIB_DIR} CACHE INTERNAL "Unified lib dir")
+set(UNIFIED_JAVA_DIR ${UNIFIED_JAVA_DIR} CACHE INTERNAL "Unified java dir")
+
+# Pass translation backend status to ATL build (box86/box64 removed)
+set(BOX86_FOUND FALSE CACHE INTERNAL "box86 found")
+set(BOX64_FOUND FALSE CACHE INTERNAL "box64 found")
+
+add_subdirectory(${CMAKE_SOURCE_DIR}/atl EXCLUDE_FROM_ALL)
+
+# Ensure art_standalone artifacts are built before libtranslation_layer_main links
+add_dependencies(libtranslation_layer_main art_standalone_build)
+
+# =============================================================================
+# ARM Translation Tests
+# =============================================================================
+add_subdirectory(${CMAKE_SOURCE_DIR}/tests/arm_translation EXCLUDE_FROM_ALL)
+add_subdirectory(${CMAKE_SOURCE_DIR}/tests/elf EXCLUDE_FROM_ALL)
+
+# =============================================================================
+# Aggregate targets
+# =============================================================================
+add_custom_target(all_build ALL DEPENDS
+    wolfssl
+    dl_bio
+    c_bio
+    pthread_bio
+    stdc++_bio
+    art_standalone_all
+    libandroid
+    libtranslation_layer_main
+    android-translation-layer.bin
+    android-translation-layer
+    api-impl
 )
-
-add_custom_target(wolfssl DEPENDS ${WOLFSSL_BUILD_DIR}/.built)
-
-# =============================================================================
-# Step 2: Build libunwind
-# =============================================================================
-set(LIBUNWIND_DIR "${THIRDPARTY_DIR}/libunwind")
-set(LIBUNWIND_BUILD_DIR "${BUILD_DIR}/libunwind_build")
-
-add_custom_command(
-    OUTPUT ${LIBUNWIND_BUILD_DIR}/.built
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${LIBUNWIND_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIBUNWIND_DIR} autoreconf -i
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIBUNWIND_BUILD_DIR} ${LIBUNWIND_DIR}/configure
-        --prefix=${INSTALL_PREFIX}
-        --libdir=${LIB_DIR}
-        --includedir=${INCLUDE_DIR}
-        --enable-shared
-        --disable-static
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIBUNWIND_BUILD_DIR} make -j${NPROC}
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIBUNWIND_BUILD_DIR} make install
-    # Generate pkg-config file for libunwind
-    COMMAND ${CMAKE_COMMAND} -E echo "prefix=${INSTALL_PREFIX}" > ${PKGCONFIG_DIR}/libunwind.pc
-    COMMAND sh -c "echo 'libdir=${LIB_DIR}' >> ${PKGCONFIG_DIR}/libunwind.pc"
-    COMMAND sh -c "echo 'includedir=${INCLUDE_DIR}' >> ${PKGCONFIG_DIR}/libunwind.pc"
-    COMMAND ${CMAKE_COMMAND} -E echo "" >> ${PKGCONFIG_DIR}/libunwind.pc
-    COMMAND ${CMAKE_COMMAND} -E echo "Name: libunwind" >> ${PKGCONFIG_DIR}/libunwind.pc
-    COMMAND ${CMAKE_COMMAND} -E echo "Description: libunwind base library" >> ${PKGCONFIG_DIR}/libunwind.pc
-    COMMAND ${CMAKE_COMMAND} -E echo "Version: 1.8.3" >> ${PKGCONFIG_DIR}/libunwind.pc
-    COMMAND sh -c "echo 'Libs: -L\$${libdir} -lunwind' >> ${PKGCONFIG_DIR}/libunwind.pc"
-    COMMAND sh -c "echo 'Cflags: -I\$${includedir}' >> ${PKGCONFIG_DIR}/libunwind.pc"
-    COMMAND ${CMAKE_COMMAND} -E touch ${LIBUNWIND_BUILD_DIR}/.built
-    DEPENDS wolfssl
-    COMMENT "Building libunwind..."
-    VERBATIM
-)
-
-add_custom_target(libunwind DEPENDS ${LIBUNWIND_BUILD_DIR}/.built)
-
-# =============================================================================
-# Step 3: Build bionic_translation
-# =============================================================================
-set(BIONIC_DIR "${THIRDPARTY_DIR}/bionic_translation")
-set(BIONIC_BUILD_DIR "${BUILD_DIR}/bionic_build")
-
-add_custom_command(
-    OUTPUT ${BIONIC_BUILD_DIR}/.built
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${BIONIC_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E env
-        PKG_CONFIG_PATH=${PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:$ENV{LD_LIBRARY_PATH}
-        C_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{C_INCLUDE_PATH}
-        CPLUS_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{CPLUS_INCLUDE_PATH}
-        LIBRARY_PATH=${LIB_DIR}:$ENV{LIBRARY_PATH}
-        meson setup ${BIONIC_BUILD_DIR} ${BIONIC_DIR}
-            --prefix=${INSTALL_PREFIX}
-            --libdir=lib
-            --buildtype=release
-            -Dpkg_config_path=${PKGCONFIG_DIR}
-    COMMAND ${CMAKE_COMMAND} -E env
-        PKG_CONFIG_PATH=${PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:$ENV{LD_LIBRARY_PATH}
-        C_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{C_INCLUDE_PATH}
-        CPLUS_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{CPLUS_INCLUDE_PATH}
-        LIBRARY_PATH=${LIB_DIR}:$ENV{LIBRARY_PATH}
-        meson compile -C ${BIONIC_BUILD_DIR} -j${NPROC}
-    # Copy libraries directly from the build directory (only .so files, not .p directories)
-    COMMAND ${CMAKE_COMMAND} -E copy ${BIONIC_BUILD_DIR}/libdl_bio.so.0.0.1 ${LIB_DIR}/
-    COMMAND ${CMAKE_COMMAND} -E copy ${BIONIC_BUILD_DIR}/libc_bio.so.0 ${LIB_DIR}/
-    COMMAND ${CMAKE_COMMAND} -E copy ${BIONIC_BUILD_DIR}/libpthread_bio.so.0 ${LIB_DIR}/
-    COMMAND ${CMAKE_COMMAND} -E copy ${BIONIC_BUILD_DIR}/libstdc++_bio.so.0 ${LIB_DIR}/
-    # Create symlinks
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIB_DIR} ${CMAKE_COMMAND} -E create_symlink libdl_bio.so.0.0.1 libdl_bio.so
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIB_DIR} ${CMAKE_COMMAND} -E create_symlink libc_bio.so.0 libc_bio.so
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIB_DIR} ${CMAKE_COMMAND} -E create_symlink libpthread_bio.so.0 libpthread_bio.so
-    COMMAND ${CMAKE_COMMAND} -E chdir ${LIB_DIR} ${CMAKE_COMMAND} -E create_symlink libstdc++_bio.so.0 libstdc++_bio.so
-    COMMAND ${CMAKE_COMMAND} -E touch ${BIONIC_BUILD_DIR}/.built
-    DEPENDS libunwind
-    COMMENT "Building bionic_translation..."
-    VERBATIM
-)
-
-add_custom_target(bionic_translation DEPENDS ${BIONIC_BUILD_DIR}/.built)
-
-# =============================================================================
-# Step 4: Build art_standalone
-# =============================================================================
-set(ART_DIR "${THIRDPARTY_DIR}/art_standalone")
-
-add_custom_command(
-    OUTPUT ${BUILD_DIR}/art_standalone/.built
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${BUILD_DIR}/art_standalone
-    # Create external/wolfssl directory with headers from our build
-    COMMAND ${CMAKE_COMMAND} -E remove_directory ${ART_DIR}/external/wolfssl
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${ART_DIR}/external/wolfssl
-    # Copy all wolfssl headers including the built options.h
-    COMMAND sh -c "cp -r ${THIRDPARTY_DIR}/wolfssl/wolfssl ${ART_DIR}/external/wolfssl/"
-    COMMAND ${CMAKE_COMMAND} -E copy ${INSTALL_PREFIX}/include/wolfssl/options.h ${ART_DIR}/external/wolfssl/wolfssl/
-    # Build art_standalone with wolfssl library path
-    COMMAND ${CMAKE_COMMAND} -E env
-        LIBRARY_PATH=${LIB_DIR}:$ENV{LIBRARY_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:$ENV{LD_LIBRARY_PATH}
-        ${CMAKE_COMMAND} -E chdir ${ART_DIR} make -j${NPROC} ____LIBDIR=lib
-    COMMAND ${CMAKE_COMMAND} -E chdir ${ART_DIR} make install
-        ____PREFIX=${INSTALL_PREFIX}
-        ____LIBDIR=lib
-    # Copy binaries
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ART_DIR}/out/host/linux-x86/bin/dx ${BIN_DIR}/
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ART_DIR}/out/host/linux-x86/bin/dex2oat ${BIN_DIR}/
-    COMMAND sh -c "test -f ${ART_DIR}/out/host/linux-x86/bin/dalvikvm64 && cp ${ART_DIR}/out/host/linux-x86/bin/dalvikvm64 ${BIN_DIR}/ || true"
-    COMMAND sh -c "test -f ${ART_DIR}/out/host/linux-x86/bin/dalvikvm && cp ${ART_DIR}/out/host/linux-x86/bin/dalvikvm ${BIN_DIR}/ || true"
-    # Copy art libraries
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/*.so ${LIB_DIR}/art/ 2>/dev/null || true"
-    # Copy JNI libraries
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/libjavacore.so ${LIB_DIR}/java/dex/art/natives/ 2>/dev/null || true"
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/libnativehelper.so ${LIB_DIR}/java/dex/art/natives/ 2>/dev/null || true"
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/libopenjdk.so ${LIB_DIR}/java/dex/art/natives/ 2>/dev/null || true"
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/libopenjdkjvm.so ${LIB_DIR}/java/dex/art/natives/ 2>/dev/null || true"
-    COMMAND sh -c "cp -P ${ART_DIR}/out/host/linux-x86/lib64/libwolfssljni.so ${LIB_DIR}/java/dex/art/natives/ 2>/dev/null || true"
-    # Copy jar files
-    COMMAND sh -c "cp ${ART_DIR}/out/host/linux-x86/framework/*.jar ${LIB_DIR}/java/dex/art/ 2>/dev/null || true"
-    COMMAND sh -c "cp ${ART_DIR}/out/host/common/obj/JAVA_LIBRARIES/core-all-hostdex_intermediates/classes.jar ${LIB_DIR}/java/core-all_classes.jar 2>/dev/null || true"
-    COMMAND sh -c "cp ${ART_DIR}/out/host/common/obj/JAVA_LIBRARIES/core-junit-hostdex_intermediates/classes.jar ${LIB_DIR}/java/core-junit_classes.jar 2>/dev/null || true"
-    COMMAND sh -c "cp ${ART_DIR}/out/host/common/obj/JAVA_LIBRARIES/junit-runner-hostdex_intermediates/classes.jar ${LIB_DIR}/java/junit-runner_classes.jar 2>/dev/null || true"
-    # Copy dx.jar
-    COMMAND sh -c "cp ${ART_DIR}/out/host/linux-x86/framework/dx.jar ${LIB_DIR}/java/ 2>/dev/null || true"
-    # Copy headers
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${INCLUDE_DIR}/androidfw
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${ART_DIR}/libandroidfw/include/androidfw/androidfw_c_api.h
-        ${INCLUDE_DIR}/androidfw/
-    # Generate pkg-config file from template
-    COMMAND sed "s|@PREFIX@|${BUILD_DIR}|g" ${CMAKE_SOURCE_DIR}/cmake/art-standalone.pc.in > ${PKGCONFIG_DIR}/art-standalone.pc
-    COMMAND ${CMAKE_COMMAND} -E touch ${BUILD_DIR}/art_standalone/.built
-    DEPENDS bionic_translation
-    COMMENT "Building art_standalone..."
-    VERBATIM
-)
-
-add_custom_target(art_standalone DEPENDS ${BUILD_DIR}/art_standalone/.built)
-
-# =============================================================================
-# Step 5: Build android_translation_layer with meson
-# =============================================================================
-set(ATL_BUILD_DIR "${BUILD_DIR}/atl_build")
-
-add_custom_command(
-    OUTPUT ${ATL_BUILD_DIR}/.built
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${ATL_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E env
-        JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
-        PKG_CONFIG_PATH=${PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}
-        LIBRARY_PATH=${LIB_DIR}:${LIB_DIR}/art:${BIONIC_BUILD_DIR}:$ENV{LIBRARY_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:${LIB_DIR}/art:$ENV{LD_LIBRARY_PATH}
-        C_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{C_INCLUDE_PATH}
-        PATH=${BIN_DIR}:/usr/lib/jvm/java-21-openjdk-amd64/bin:$ENV{PATH}
-        meson setup ${ATL_BUILD_DIR} ${CMAKE_SOURCE_DIR}
-            --prefix=${INSTALL_PREFIX}
-            --libdir=lib
-            --buildtype=release
-            --wipe
-            -Dpkg_config_path=${PKGCONFIG_DIR}
-    COMMAND ${CMAKE_COMMAND} -E env
-        JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
-        PKG_CONFIG_PATH=${PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}
-        LIBRARY_PATH=${LIB_DIR}:${LIB_DIR}/art:${BIONIC_BUILD_DIR}:$ENV{LIBRARY_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:${LIB_DIR}/art:$ENV{LD_LIBRARY_PATH}
-        C_INCLUDE_PATH=${INCLUDE_DIR}:$ENV{C_INCLUDE_PATH}
-        PATH=${BIN_DIR}:/usr/lib/jvm/java-21-openjdk-amd64/bin:$ENV{PATH}
-        meson compile -C ${ATL_BUILD_DIR} -j${NPROC}
-    COMMAND ${CMAKE_COMMAND} -E touch ${ATL_BUILD_DIR}/.built
-    DEPENDS art_standalone
-    COMMENT "Building android_translation_layer..."
-    VERBATIM
-)
-
-add_custom_target(android_translation_layer DEPENDS ${ATL_BUILD_DIR}/.built)
-
-# =============================================================================
-# Default target
-# =============================================================================
-add_custom_target(all_build ALL DEPENDS android_translation_layer)
+add_dependencies(all_build atl_translation test_arm_translation)
 
 # =============================================================================
 # Install target
 # =============================================================================
 add_custom_target(install_all
-    COMMAND ${CMAKE_COMMAND} -E env
-        PKG_CONFIG_PATH=${PKGCONFIG_DIR}:$ENV{PKG_CONFIG_PATH}
-        LD_LIBRARY_PATH=${LIB_DIR}:${LIB_DIR}/art:$ENV{LD_LIBRARY_PATH}
-        PATH=${BIN_DIR}:$ENV{PATH}
-        meson install -C ${ATL_BUILD_DIR}
-    DEPENDS android_translation_layer
-    COMMENT "Installing android_translation_layer..."
+    COMMAND ${CMAKE_COMMAND} --install ${CMAKE_BINARY_DIR} --prefix ${UNIFIED_INSTALL_PREFIX}
+    DEPENDS all_build
+    COMMENT "Installing all components..."
 )
 
 # =============================================================================
 # Clean target
 # =============================================================================
 add_custom_target(clean_all
-    COMMAND ${CMAKE_COMMAND} -E remove_directory ${WOLFSSL_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E remove_directory ${BIONIC_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E remove_directory ${BUILD_DIR}/art_standalone
-    COMMAND ${CMAKE_COMMAND} -E remove_directory ${ATL_BUILD_DIR}
-    COMMAND ${CMAKE_COMMAND} -E chdir ${ART_DIR} make clean || true
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${CMAKE_BINARY_DIR}/thirdparty/wolfssl
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${CMAKE_BINARY_DIR}/thirdparty/bionic_translation
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${CMAKE_BINARY_DIR}/thirdparty/art_standalone
+    COMMAND ${CMAKE_COMMAND} -E remove_directory ${CMAKE_BINARY_DIR}/atl
     COMMENT "Cleaning all build directories..."
 )
 
+# =============================================================================
+# Package configuration
+# =============================================================================
+configure_file(
+    ${CMAKE_SOURCE_DIR}/thirdparty/art_standalone/art-standalone.pc.in
+    ${UNIFIED_PKGCONFIG_DIR}/art-standalone.pc
+    @ONLY
+)
+
+# =============================================================================
+# Packaging install rules (for native Linux packages)
+# =============================================================================
+if(CMAKE_INSTALL_PREFIX MATCHES "^/usr")
+    # Desktop entry
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/nadrox.desktop
+        DESTINATION share/applications
+    )
+    
+    # MIME type
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/nadrox-mime.xml
+        DESTINATION share/mime/packages
+        RENAME nadrox.xml
+    )
+    
+    # Icons
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/scalable/apps/nadrox.svg
+        DESTINATION share/icons/hicolor/scalable/apps
+    )
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/icons/hicolor/64x64/apps/nadrox.svg
+        DESTINATION share/icons/hicolor/64x64/apps
+        RENAME nadrox-apk.svg
+    )
+    
+    # Pacman hook (Arch Linux)
+    install(FILES ${CMAKE_SOURCE_DIR}/packaging/nadrox.hook
+        DESTINATION share/libalpm/hooks
+    )
+endif()
+
+# =============================================================================
+# Summary
+# =============================================================================
 message(STATUS "")
-message(STATUS "=== Unified Build System Configuration ===")
-message(STATUS "To build everything: cmake --build build")
-message(STATUS "To install: cmake --build build --target install_all")
-message(STATUS "To clean: cmake --build build --target clean_all")
+message(STATUS "=== Unified CMake Build Configuration ===")
+message(STATUS "Components:")
+message(STATUS "  - wolfSSL (CMake native)")
+message(STATUS "  - bionic_translation (CMake native)")
+message(STATUS "  - art_standalone (wrapped Makefile)")
+message(STATUS "  - android_translation_layer (CMake native)")
+message(STATUS "")
+message(STATUS "Build: cmake --build build")
+message(STATUS "Install: cmake --build build --target install_all")
+message(STATUS "Clean: cmake --build build --target clean_all")
 message(STATUS "")
